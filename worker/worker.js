@@ -4,6 +4,8 @@ import { handleHydraulicIntakeAction } from './hydraulic-intake.js';
 import { attachHydraulicPromptContext } from './hydraulic-prompt-context.js';
 import { handlePipeCandidateAction } from './pipe-candidate-intake.js';
 import { handlePipeMapAction, handlePipeMapRead } from './pipe-map-versions.js';
+import { legacyRepairSheet, repairSheet2027, repairSheets, repairDate, repairDestination,
+  repairMonth, sheetRange, readRepairTabs, findRepairRow } from './repair-year.js';
 import { handleStagingHydraulicAction, stagingEnabled } from './hydraulic-staging.js';
 
 const rateLimitMap = new Map();
@@ -585,6 +587,7 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
       }
 
       const spreadsheetId = env.GOOGLE_SHEET_ID;
+      const repairValuesUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values`;
       const APP_SECRET = env.APP_SECRET;
       
       const url = new URL(request.url);
@@ -728,16 +731,11 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
       // ==========================================
       if (request.method === "GET") {
         const accessToken = await getAccessToken();
-        const sheetRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/raw data!A:AB`, {
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        const sheetData = await sheetRes.json();
-        const rows = sheetData.values || [];
-        const headers = rows.length > 0 ? rows[0] : [];
+        const tabs = await readRepairTabs(fetch, repairValuesUrl, accessToken);
         const jsonData = [];
 
-        for (let i = 1; i < rows.length; i++) {
-          let rowObj = {};
+        for (const { title, rows, headers } of tabs) for (let i = 1; i < rows.length; i++) {
+          const rowObj = { _repairSheet: title };
           headers.forEach((h, j) => {
             let headerName = h ? h.toString().trim() : `Col_${j}`;
             let cellVal = rows[i][j] || "";
@@ -750,6 +748,12 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
           });
 
           if (rowObj['NO ADUAN'] && String(rowObj['NO ADUAN']).trim() !== '') {
+            if (title === repairSheet2027) {
+              const received = repairDate(rowObj);
+              rowObj['TARIKH & MASA TERIMA  ADUAN'] ||= received;
+              rowObj['TARIKH  TUTUP ADUAN'] ||= rowObj['TARIKH TUTUP ADUAN'] || rowObj['TARIKH TUTUP'] || '';
+              rowObj.BULAN ||= repairMonth(received);
+            }
             jsonData.push(rowObj);
           }
         }
@@ -868,16 +872,15 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
             if (records.length === 0) {
               try {
                 const accessToken = await getAccessToken();
-                const sheetRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/raw data!A:AB`, {
-                  headers: { Authorization: `Bearer ${accessToken}` }
-                });
-                const sheetJson = await sheetRes.json();
-                const rows = sheetJson.values || [];
-                const headers = rows[0] || [];
-                records = rows.slice(1).map(row => headers.reduce((record, header, index) => {
-                  record[String(header || `Col_${index}`).trim()] = row[index] || '';
+                const tabs = await readRepairTabs(fetch, repairValuesUrl, accessToken);
+                records = tabs.flatMap(({ title, rows, headers }) => rows.slice(1).map(row => {
+                  const record = headers.reduce((item, header, index) => {
+                    item[String(header || `Col_${index}`).trim()] = row[index] || '';
+                    return item;
+                  }, {});
+                  if (title === repairSheet2027 && !record.BULAN) record.BULAN = repairMonth(repairDate(record));
                   return record;
-                }, {})).filter(record => getRecordValue(record, ['NO ADUAN', 'No Aduan']));
+                })).filter(record => getRecordValue(record, ['NO ADUAN', 'No Aduan']));
               } catch (sheetError) {
                 // Kekalkan array kosong; respons akan menyatakan sumber yang tiada.
               }
@@ -1016,17 +1019,46 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
            return jsonResp({ status: 'error', message: 'Tindakan Ditolak: Akaun GUEST tidak dibenarkan mengubah data.' }, securityHeaders);
         }
 
+        if (!['addData', 'updateData', 'deleteData'].includes(action)) {
+          return jsonResp({ status: 'error', message: 'Tindakan tidak dikenali.' }, securityHeaders, 400);
+        }
         const accessToken = await getAccessToken();
-        const allRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/raw data!A:AB`, {
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        const allData = await allRes.json();
-        const rows = allData.values || [];
-        const headers = rows.length > 0 ? rows[0] : [];
+        const dataObj = reqData.data || {};
+        const complaintId = String(dataObj['NO ADUAN'] || dataObj.noAduan || dataObj['No Aduan'] || '').trim();
+        const targetId = String(reqData.noAduan || complaintId).trim();
+        const sourceSheet = reqData.sourceSheet || dataObj._repairSheet || '';
+        if (!targetId || (sourceSheet && !repairSheets.includes(sourceSheet))) {
+          return jsonResp({ status: 'error', message: 'No Aduan atau tab sumber tidak sah.' }, securityHeaders, 400);
+        }
+        const tabs = await readRepairTabs(fetch, repairValuesUrl, accessToken);
+        let target;
+        let destination;
+        try {
+          if (action !== 'addData') target = findRepairRow(tabs, targetId, sourceSheet);
+          if (action !== 'deleteData') {
+            const suppliedDate = repairDate(dataObj);
+            destination = suppliedDate || !target ? repairDestination(dataObj) : target.tab.title;
+          }
+        } catch (error) {
+          return jsonResp({ status: 'error', message: error.message }, securityHeaders, 409);
+        }
+        if (action !== 'addData' && !target) {
+          return jsonResp({ status: 'error', message: 'No Aduan tidak dijumpai pada tab sumber.' }, securityHeaders, 404);
+        }
+        if (action === 'updateData' && destination !== target.tab.title) {
+          return jsonResp({ status: 'error', message: 'Tarikh Terima yang dipilih merentasi tahun tab rekod asal.' }, securityHeaders, 409);
+        }
+        const { title, rows, headers } = target?.tab || tabs.find(tab => tab.title === destination);
         const skipHeaders = ['kpi masa tutup aduan', 'kpi aduan', 'link maps', 'bulan'];
+        if (title === repairSheet2027) skipHeaders.push('tempoh');
+        if (action === 'addData' && !headers.some(header => String(header).trim().toUpperCase() === 'NO ADUAN')) {
+          return jsonResp({ status: 'error', message: `Pengepala tab ${title} belum tersedia.` }, securityHeaders, 409);
+        }
+        if (action === 'addData' && title === repairSheet2027 && findRepairRow(tabs, complaintId, title)) {
+          return jsonResp({ status: 'error', message: 'No Aduan sudah wujud pada tab 2027 pembaikan.' }, securityHeaders, 409);
+        }
 
         if (action === 'addData') {
-          const dataObj = reqData.data;
           let newRow = new Array(headers.length).fill('');
           
           headers.forEach((header, j) => {
@@ -1043,7 +1075,7 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
           });
 
           while (newRow.length < 20) newRow.push('');
-          const newRowIndex = rows.length + 1;
+          const newRowIndex = title === legacyRepairSheet ? rows.length + 1 : null;
           processTurapLogic(newRow, newRowIndex);
 
           let sendLength = headers.length;
@@ -1056,32 +1088,39 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
             }
           }
           const trimmedRow = newRow.slice(0, sendLength);
+          if (title === repairSheet2027) {
+            const monthColumn = headers.findIndex(header => /^bulan$/i.test(String(header).trim()));
+            const mapColumn = headers.findIndex(header => /^link maps$/i.test(String(header).trim()));
+            const coordinateColumn = headers.findIndex(header => /^kordinat$/i.test(String(header).trim()));
+            const receivedColumn = headers.findIndex(header => repairDate({ [header]: true }));
+            for (let index = 0; index < headers.length; index++) {
+              if (skipHeaders.includes(String(headers[index]).trim().toLowerCase())) trimmedRow[index] = null;
+            }
+            if (monthColumn >= 0 && receivedColumn >= 0) {
+              const received = `INDEX(${columnToLetter(receivedColumn + 1)}:${columnToLetter(receivedColumn + 1)},ROW())`;
+              trimmedRow[monthColumn] = `=IF(${received}="","",CHOOSE(MONTH(${received}),"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec")&"-"&TEXT(${received},"yy"))`;
+            }
+            if (mapColumn >= 0 && coordinateColumn >= 0) {
+              const col = columnToLetter(coordinateColumn + 1);
+              const coordinates = `INDEX(${col}:${col},ROW())`;
+              trimmedRow[mapColumn] = `=IF(${coordinates}="","","https://www.google.com/maps?q="&SUBSTITUTE(${coordinates}," ",""))`;
+            }
+          }
 
-          await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/raw data!A1:append?valueInputOption=USER_ENTERED`, {
+          // A:D identifies the complaint table independently of calculated columns.
+          const appendRange = title === legacyRepairSheet ? 'A1' : 'A:D';
+          const appendResponse = await fetch(`${repairValuesUrl}/${encodeURIComponent(sheetRange(title, appendRange))}:append?valueInputOption=USER_ENTERED`, {
             method: "POST",
             headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
             body: JSON.stringify({ values: [trimmedRow] })
           });
+          if (!appendResponse.ok) throw new Error(`Google Sheets menolak simpanan ke ${title}.`);
 
           return jsonResp({ status: 'success', message: 'Data berjaya ditambah' }, securityHeaders);
         }
 
         if (action === 'updateData') {
-          const dataObj = reqData.data;
-          const targetNoAduan = String(dataObj['NO ADUAN'] || dataObj['noAduan'] || dataObj['No Aduan']).trim();
-          
-          let targetRowIndex = -1;
-          let noAduanColIdx = headers.findIndex(h => h && h.toString().trim().toUpperCase() === 'NO ADUAN');
-          if (noAduanColIdx === -1) noAduanColIdx = 0;
-
-          for (let i = 1; i < rows.length; i++) {
-            if (String(rows[i][noAduanColIdx]).trim() === targetNoAduan) {
-              targetRowIndex = i + 1;
-              break;
-            }
-          }
-
-          if (targetRowIndex === -1) return jsonResp({ status: 'error', message: 'No Aduan tidak dijumpai untuk dikemaskini' }, securityHeaders);
+          const targetRowIndex = target.rowNumber;
 
           let updateDataEntries = [];
           headers.forEach((header, j) => {
@@ -1095,7 +1134,7 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
                 if (valToUpdate !== undefined && valToUpdate !== null) {
                   const colLetter = columnToLetter(j + 1);
                   updateDataEntries.push({
-                    range: `raw data!${colLetter}${targetRowIndex}`,
+                    range: sheetRange(title, `${colLetter}${targetRowIndex}`),
                     values: [[valToUpdate]]
                   });
                 }
@@ -1124,7 +1163,7 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
             if (idx < headers.length) {
               const colLetter = columnToLetter(idx + 1);
               updateDataEntries.push({
-                range: `raw data!${colLetter}${targetRowIndex}`,
+                range: sheetRange(title, `${colLetter}${targetRowIndex}`),
                 values: [[updatedRow[idx]]]
               });
             }
@@ -1135,31 +1174,31 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
           let finalEntries = Object.values(uniqueEntriesMap);
 
           if (finalEntries.length > 0) {
-            await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`, {
+            const updateResponse = await fetch(`${repairValuesUrl}:batchUpdate`, {
               method: "POST",
               headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
               body: JSON.stringify({ valueInputOption: "USER_ENTERED", data: finalEntries })
             });
+            if (!updateResponse.ok) throw new Error(`Google Sheets menolak kemas kini di ${title}.`);
           }
 
           return jsonResp({ status: 'success', message: 'Data berjaya dikemaskini' }, securityHeaders);
         }
 
         if (action === 'deleteData') {
-          const targetNoAduan = String(reqData.noAduan).trim();
-          
-          let targetRowIndex = -1;
-          let noAduanColIdx = headers.findIndex(h => h && h.toString().trim().toUpperCase() === 'NO ADUAN');
-          if (noAduanColIdx === -1) noAduanColIdx = 0;
-
-          for (let i = 1; i < rows.length; i++) {
-            if (String(rows[i][noAduanColIdx]).trim() === targetNoAduan) {
-              targetRowIndex = i + 1;
-              break;
-            }
+          const targetRowIndex = target.rowNumber;
+          if (title === repairSheet2027) {
+            // Keep the row structure and the array formulas anchored in E2:G2.
+            const ranges = [sheetRange(title, `A${targetRowIndex}:D${targetRowIndex}`),
+              sheetRange(title, `H${targetRowIndex}:AB${targetRowIndex}`)];
+            const clearResponse = await fetch(`${repairValuesUrl}:batchClear`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ranges })
+            });
+            if (!clearResponse.ok) throw new Error(`Google Sheets menolak pemadaman di ${title}.`);
+            return jsonResp({ status: 'success', message: 'Rekod berjaya dipadam' }, securityHeaders);
           }
-
-          if (targetRowIndex === -1) return jsonResp({ status: 'error', message: 'No Aduan tidak dijumpai untuk dipadam' }, securityHeaders);
 
           const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}`, {
             headers: { Authorization: `Bearer ${accessToken}` }
@@ -1167,13 +1206,8 @@ export default { async scheduled(controller, env, ctx) { console.log(JSON.string
           const metaData = await metaRes.json();
           const sheetList = metaData.sheets || [];
           
-          let targetSheetId = 0;
-          for (const s of sheetList) {
-            if (s.properties.title.trim().toLowerCase() === 'raw data') {
-              targetSheetId = s.properties.sheetId;
-              break;
-            }
-          }
+          const targetSheetId = sheetList.find(sheet => sheet.properties.title === title)?.properties.sheetId;
+          if (!Number.isInteger(targetSheetId)) throw new Error(`Tab ${title} tidak ditemui.`);
 
           const deleteRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
             method: "POST",
@@ -1305,7 +1339,8 @@ function processTurapLogic(rowArray, rowIndex) {
       const formattedNext30 = `${pad(next30.getDate())}/${pad(next30.getMonth()+1)}/${next30.getFullYear()} ${pad(next30.getHours())}:${pad(next30.getMinutes())}`;
       
       rowArray[17] = formattedNext30;
-      rowArray[18] = `=IF(ISBLANK(R${rowIndex}), "", IF(TODAY()>=INT(R${rowIndex}), 0, INT(R${rowIndex}) - TODAY()))`;
+      const reviewDate = rowIndex ? `R${rowIndex}` : 'INDEX(R:R,ROW())';
+      rowArray[18] = `=IF(ISBLANK(${reviewDate}), "", IF(TODAY()>=INT(${reviewDate}), 0, INT(${reviewDate}) - TODAY()))`;
     }
   } else if (sivilVal === "") {
     rowArray[16] = ""; rowArray[17] = ""; rowArray[18] = "";
