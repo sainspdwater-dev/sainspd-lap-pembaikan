@@ -330,10 +330,14 @@
                     <div id="filter-district-container" class="grid grid-cols-1 lg:grid-cols-3 gap-4"></div>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
                     <div>
                         <label class="text-xs font-bold text-slate-600 dark:text-gray-400 mb-1 block uppercase" for="filter-search">Carian</label>
                         <input type="text" id="filter-search" class="filter-select w-full rounded px-3 py-2 text-sm" autocomplete="off" placeholder="Cari apa sahaja...">
+                    </div>
+                    <div>
+                        <label class="text-xs font-bold text-slate-600 dark:text-gray-400 mb-1 block uppercase" for="filter-tahun">Tahun</label>
+                        <select id="filter-tahun" class="filter-select w-full rounded px-3 py-2 text-sm"><option value="">Semua Tahun</option></select>
                     </div>
                     <div>
                         <label class="text-xs font-bold text-slate-600 dark:text-gray-400 mb-1 block uppercase" for="filter-bulan">Bulan</label>
@@ -449,6 +453,8 @@
                         </select>
                     </div>
                     <div class="flex items-center gap-2">
+                        <label class="text-xs font-bold text-slate-600 dark:text-gray-400 uppercase" for="mgmt-filter-tahun">Tahun</label>
+                        <select id="mgmt-filter-tahun" class="filter-select rounded px-3 py-1.5 text-sm"><option value="">Semua Tahun</option></select>
                         <label class="text-xs font-bold text-slate-600 dark:text-gray-400 uppercase" for="mgmt-filter-bulan">Tapis Bulan:</label>
                         <select id="mgmt-filter-bulan" aria-label="Tapis bulan pengurusan" class="filter-select rounded px-3 py-1.5 text-sm">
                             <option value="">Semua</option>
@@ -514,6 +520,8 @@
                         <input type="text" id="cro-search" class="filter-select rounded px-3 py-1.5 text-sm w-48" autocomplete="off" placeholder="Cari rekod...">
                     </div>
                     <div class="flex items-center gap-2">
+                        <label class="text-xs font-bold text-slate-600 dark:text-gray-400 uppercase" for="cro-filter-tahun">Tahun</label>
+                        <select id="cro-filter-tahun" class="filter-select rounded px-3 py-1.5 text-sm"><option value="">Semua Tahun</option></select>
                         <label class="text-xs font-bold text-slate-600 dark:text-gray-400 uppercase" for="cro-filter-bulan">Bulan:</label>
                         <select id="cro-filter-bulan" aria-label="Tapis bulan CRO" class="filter-select rounded px-3 py-1.5 text-sm">
                             <option value="">Semua</option>
@@ -2138,6 +2146,22 @@
             return new Date(str);
         }
 
+        function repairRecordYear(row) {
+            const received = Object.entries(row).find(([key, value]) =>
+                value && /^(TARIKH & MASA TERIMA ADUAN|TARIKH TERIMA|TARIKHTERIMA)$/i.test(key.trim().replace(/\s+/g, ' '))
+            )?.[1];
+            const date = parseCustomDate(received);
+            return date.getTime() > 0 ? String(date.getFullYear()) : '';
+        }
+
+        function repairRecordSheet(row) {
+            return row._repairSheet || (repairRecordYear(row) === '2027' ? '2027 pembaikan' : 'raw data');
+        }
+
+        function repairNoMatches(row, id, sheet) {
+            return String(row['NO ADUAN']).trim() === String(id).trim() && (!sheet || repairRecordSheet(row) === sheet);
+        }
+
         function formatDateToDDMMYYYY(val) {
             if(!val) return '-';
             const d = parseCustomDate(val);
@@ -2391,6 +2415,14 @@
         }
 
         function triggerPreviewBeforeSave(actionType, payloadData) {
+            const year = repairRecordYear(payloadData);
+            if (year > '2027') {
+                return showToast('Tab pembaikan untuk tahun ini belum tersedia.', 'error');
+            }
+            if (actionType === 'updateData' && year && payloadData._repairSheet
+                && (year === '2027' ? '2027 pembaikan' : 'raw data') !== payloadData._repairSheet) {
+                return showToast('Tarikh Terima baharu merentasi tahun simpanan. Semak tahun sebelum menyimpan.', 'error');
+            }
             pendingMutationAction = actionType;
             pendingMutationData = payloadData;
             recordModal.classList.add('hidden');
@@ -2433,6 +2465,7 @@
         });
 
         async function sendMutation(actionType, payloadData) {
+            const sourceSheet = payloadData._repairSheet || '';
             if (window.sainsDesktop) return sendDesktopMutation(actionType, payloadData);
             const noAduan = payloadData['NO ADUAN'] || payloadData.noAduan;
             let targetNoAduanForBackend = noAduan; 
@@ -2443,12 +2476,13 @@
             else if(actionType === 'updateData') {
                 const searchNoAduan = payloadData._oldNoAduan || noAduan;
                 targetNoAduanForBackend = searchNoAduan; 
-                const idx = rawData.findIndex(item => String(item['NO ADUAN']).trim() === String(searchNoAduan).trim());
+                const idx = rawData.findIndex(item => repairNoMatches(item, searchNoAduan, sourceSheet));
                 if(idx !== -1) { 
                     rawData[idx] = { ...rawData[idx], ...payloadData }; 
                 }
             } else if(actionType === 'deleteData') {
-                rawData = rawData.filter(item => String(item['NO ADUAN']).trim() === String(noAduan).trim() === false);
+                const idx = rawData.findIndex(item => repairNoMatches(item, noAduan, sourceSheet));
+                if (idx !== -1) rawData.splice(idx, 1);
             }
             
             let cleanPayload = { ...payloadData };
@@ -2468,7 +2502,7 @@
                         'Content-Type': 'application/json',
                         'Authorization': `Bearer ${localStorage.getItem('sainsToken')}`
                     },
-                    body: JSON.stringify({ action: actionType, data: cleanPayload, noAduan: targetNoAduanForBackend })
+                    body: JSON.stringify({ action: actionType, data: cleanPayload, noAduan: targetNoAduanForBackend, sourceSheet })
                 });
                 
                 if(res.status === 401) return safeLogout("Sesi log masuk tamat tempoh.");
@@ -2480,7 +2514,7 @@
                 } else { throw new Error(result.message || "Ralat operasi pelayan"); }
             } catch(err) {
                 let queue = JSON.parse(localStorage.getItem('sainsOfflineQueue') || '[]');
-                queue.push({ action: actionType, data: cleanPayload, noAduan: targetNoAduanForBackend });
+                queue.push({ action: actionType, data: cleanPayload, noAduan: targetNoAduanForBackend, sourceSheet });
                 localStorage.setItem('sainsOfflineQueue', JSON.stringify(queue));
                 showToast("Pelayan sibuk. Disimpan dalam giliran latar belakang.", "error");
             }
@@ -2499,7 +2533,7 @@
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${localStorage.getItem('sainsToken')}`
                         },
-                        body: JSON.stringify({ action: item.action, data: item.data, noAduan: item.noAduan })
+                        body: JSON.stringify({ action: item.action, data: item.data, noAduan: item.noAduan, sourceSheet: item.sourceSheet })
                     });
                     if(res.status === 401) return safeLogout("Sesi log masuk tamat tempoh.");
                     const result = await res.json();
@@ -2518,10 +2552,12 @@
             if(!tbody) return;
 
             const sBulan = document.getElementById('cro-filter-bulan').value;
+            const year = document.getElementById('cro-filter-tahun').value;
             const sStatus = document.getElementById('cro-filter-status').value;
             const sSearch = document.getElementById('cro-search').value.toLowerCase();
             
             let displayData = rawData.filter(row => {
+                if (year && repairRecordYear(row) !== year) return false;
                 if (window.sainsDesktop && row._desktopDraft) return !sSearch || Object.values(row).join(' ').toLowerCase().includes(sSearch);
                 if (sBulan && row['BULAN'] !== sBulan) return false;
                 const isComplete = window.isRowComplete(row);
@@ -2550,10 +2586,10 @@
                 const trClass = isComplete ? 'row-complete' : '';
 
                 html += `
-                    <tr class="${trClass}">
+                    <tr class="${trClass}" data-repair-sheet="${escapeHTML(repairRecordSheet(row))}">
                         <td class="col-1 text-center p-1 whitespace-nowrap" tabindex="-1">
                             <button type="button" onclick="saveCroRow(this)" class="text-blue-600 hover:text-blue-800 bg-blue-100 hover:bg-blue-200 px-2 py-1 rounded text-xs mx-0.5 transition font-bold shadow-sm" title="Simpan"><i class="fa-solid fa-save"></i> SIMPAN</button>
-                            <button type="button" onclick="confirmDeleteCro('${escapeHTML(noAduan)}')" class="text-red-600 hover:text-red-800 bg-red-100 hover:bg-red-200 px-2 py-1 rounded text-xs mx-0.5 transition shadow-sm" title="Padam"><i class="fa-solid fa-trash"></i></button>
+                            <button type="button" onclick="confirmDeleteCro(this)" class="text-red-600 hover:text-red-800 bg-red-100 hover:bg-red-200 px-2 py-1 rounded text-xs mx-0.5 transition shadow-sm" title="Padam"><i class="fa-solid fa-trash"></i></button>
                         </td>
                         <td class="col-2" tabindex="0"><input type="text" class="excel-input cro-noAduan font-bold" value="${escapeHTML(noAduan)}" readonly autocomplete="off">${row._desktopDraft ? '<span class="text-amber-700 text-xs font-bold">DRAF OFFLINE</span>' : ''}</td>
                         <td tabindex="0"><input type="text" class="excel-input cro-zon" list="list-zon" value="${escapeHTML(row['ZON']||'')}" autocomplete="off"></td>
@@ -2822,8 +2858,10 @@
                 "DILAKSANAKAN OLEH": tr.querySelector('.cro-pelaksana').value
             };
 
-            const exists = rawData.some(r => String(r['NO ADUAN']).trim() === String(noAduan).trim());
+            const source = tr.dataset.repairSheet || repairRecordSheet(payloadData);
+            const exists = rawData.some(r => repairNoMatches(r, noAduan, source));
             const action = exists && !isNew ? 'updateData' : (exists && isNew ? 'updateData' : 'addData');
+            if (action === 'updateData') payloadData._repairSheet = source;
             
             triggerPreviewBeforeSave(action, payloadData);
             
@@ -2834,9 +2872,11 @@
             }
         }
 
-        window.confirmDeleteCro = function(noAduan) {
+        window.confirmDeleteCro = function(button) {
+            const row = button.closest('tr');
+            const noAduan = row.querySelector('.cro-noAduan').value.trim();
             if(confirm(`Adakah anda pasti mahu memadam rekod ${noAduan}?`)) {
-                sendMutation('deleteData', { noAduan: noAduan });
+                sendMutation('deleteData', { noAduan, _repairSheet: row.dataset.repairSheet });
             }
         }
 
@@ -2862,12 +2902,13 @@
         document.getElementById('closeModalBtn').addEventListener('click', closeModals);
         document.getElementById('closeDeleteModal').addEventListener('click', closeModals);
 
-        window.openEditModal = function(noAduan) {
-            const rowData = rawData.find(item => String(item['NO ADUAN']).trim() === String(noAduan).trim());
+        window.openEditModal = function(noAduan, sheet) {
+            const rowData = rawData.find(item => repairNoMatches(item, noAduan, sheet));
             if(!rowData) return;
 
             currentMode = 'update';
             window.currentOriginalNoAduan = String(noAduan).trim();
+            window.currentOriginalRepairSheet = repairRecordSheet(rowData);
             document.getElementById('modalTitleText').innerText = "Kemaskini Rekod: " + escapeHTML(noAduan);
             document.getElementById('modalSubmitBtn').innerHTML = `<i class="fa-solid fa-floppy-disk"></i> Semak & Kemaskini`;
             
@@ -2917,15 +2958,18 @@
             }
 
             if (currentMode === 'add') {
-                const exists = rawData.some(r => String(r['NO ADUAN'] || r['noAduan'] || '').trim().toLowerCase() === noAduan.toLowerCase());
+                const exists = rawData.some(r => repairRecordSheet(r) === repairRecordSheet(payload)
+                    && String(r['NO ADUAN'] || r['noAduan'] || '').trim().toLowerCase() === noAduan.toLowerCase());
                 if (exists) {
                     showToast(`No Aduan "${noAduan}" sudah wujud dalam sistem! Sila guna nombor aduan yang lain.`, "error");
                     return;
                 }
             } else if (currentMode === 'update') {
                 payload._oldNoAduan = window.currentOriginalNoAduan;
+                payload._repairSheet = window.currentOriginalRepairSheet;
                 if (noAduan.toLowerCase() !== String(window.currentOriginalNoAduan).toLowerCase()) {
-                    const exists = rawData.some(r => String(r['NO ADUAN'] || r['noAduan'] || '').trim().toLowerCase() === noAduan.toLowerCase());
+                    const exists = rawData.some(r => repairRecordSheet(r) === payload._repairSheet
+                        && String(r['NO ADUAN'] || r['noAduan'] || '').trim().toLowerCase() === noAduan.toLowerCase());
                     if (exists) {
                         showToast(`No Aduan "${noAduan}" sudah wujud pada rekod lain!`, "error");
                         return;
@@ -2940,7 +2984,11 @@
         document.getElementById('confirmDeleteBtn').addEventListener('click', () => {
             const noAduan = document.getElementById('del-noAduan').value.trim();
             if(!noAduan) { alert('Sila masukkan No Aduan'); return; }
-            if(confirm(`Adakah anda pasti mahu memadam rekod ${noAduan}?`)) { sendMutation('deleteData', { noAduan: noAduan }); }
+            const year = document.getElementById('mgmt-filter-tahun').value;
+            const matches = rawData.filter(row => repairNoMatches(row, noAduan) && (!year || repairRecordYear(row) === year));
+            const sheets = [...new Set(matches.map(repairRecordSheet))];
+            if (sheets.length > 1) return showToast('Pilih tahun rekod yang hendak dipadam.', 'error');
+            if(confirm(`Adakah anda pasti mahu memadam rekod ${noAduan}?`)) { sendMutation('deleteData', { noAduan, _repairSheet: sheets[0] }); }
         });
 
         function setupEvents() {
@@ -3041,6 +3089,7 @@
             
             document.getElementById('btn-reset').addEventListener('click', () => {
                 document.getElementById('filter-search').value = ''; 
+                syncRepairMonthOptions('filter-tahun', 'filter-bulan', true);
                 const latestMonths = sortMonths([...new Set(rawData.map(i => i['BULAN']).filter(Boolean))]);
                 document.getElementById('filter-bulan').value = latestMonths.length > 0 ? latestMonths[latestMonths.length - 1] : '';
                 document.getElementById('filter-kategori').value = ''; document.getElementById('filter-jenis-paip').value = '';
@@ -3048,6 +3097,18 @@
                 document.querySelectorAll('.zon-checkbox, .district-checkbox').forEach(cb => cb.checked = false);
                 applyFilters();
             });
+
+            for (const [yearId, monthId, refresh] of [
+                ['filter-tahun', 'filter-bulan', applyFilters],
+                ['mgmt-filter-tahun', 'mgmt-filter-bulan', updateManagementTable],
+                ['cro-filter-tahun', 'cro-filter-bulan', () => { croCurrentPage = 1; updateCroTable(); }]
+            ]) {
+                document.getElementById(yearId).addEventListener('change', () => {
+                    document.getElementById(monthId).value = '';
+                    syncRepairMonthOptions(yearId, monthId);
+                    refresh();
+                });
+            }
 
             ['filter-bulan', 'filter-kategori', 'filter-jenis-paip', 'filter-saiz-paip', 'filter-search'].forEach(id => {
                 document.getElementById(id).addEventListener('input', applyFilters);
@@ -3732,6 +3793,18 @@
             return escapeHTML(val);
         }
 
+        function syncRepairMonthOptions(yearId, monthId, reset = false) {
+            const yearSelect = document.getElementById(yearId);
+            const monthSelect = document.getElementById(monthId);
+            if (reset) yearSelect.value = '';
+            const previous = monthSelect.value;
+            const months = sortMonths([...new Set(rawData
+                .filter(row => !yearSelect.value || repairRecordYear(row) === yearSelect.value)
+                .map(row => row.BULAN).filter(Boolean))]);
+            monthSelect.replaceChildren(new Option('Semua', ''), ...months.map(month => new Option(month, month)));
+            monthSelect.value = months.includes(previous) ? previous : '';
+        }
+
         function populateFilters() {
             const uniqueValues = (key) => [...new Set(rawData.map(i => i[key]).filter(Boolean))];
             const populateSel = (id, vals) => {
@@ -3742,12 +3815,20 @@
             };
 
             const sortedMonths = sortMonths(uniqueValues('BULAN'));
-            populateSel('filter-bulan', sortedMonths);
+            for (const [yearId, monthId] of [['filter-tahun','filter-bulan'], ['mgmt-filter-tahun','mgmt-filter-bulan'], ['cro-filter-tahun','cro-filter-bulan']]) {
+                const yearSelect = document.getElementById(yearId);
+                const monthSelect = document.getElementById(monthId);
+                const firstLoad = yearSelect.options.length === 1;
+                const previousYear = yearSelect.value;
+                const years = [...new Set(['2026', '2027', ...rawData.map(repairRecordYear).filter(Boolean)])].sort();
+                yearSelect.replaceChildren(new Option('Semua Tahun', ''), ...years.map(year => new Option(year, year)));
+                yearSelect.value = years.includes(previousYear) ? previousYear : '';
+                syncRepairMonthOptions(yearId, monthId);
+                if (firstLoad && sortedMonths.length) monthSelect.value = sortedMonths.at(-1);
+            }
             populateSel('filter-kategori', uniqueValues('KATEGORI').sort());
             populateSel('filter-jenis-paip', uniqueValues('JENIS PAIP').sort());
             populateSel('filter-saiz-paip', sortNumeric(uniqueValues('SAIZ PAIP')));
-            populateSel('mgmt-filter-bulan', sortedMonths);
-            populateSel('cro-filter-bulan', sortedMonths);
             populateSel('ai-filter-bulan', sortedMonths);
 
             const districtsSet = new Set();
@@ -3760,12 +3841,6 @@
             populateSel('ai-filter-district', [...districtsSet].sort());
 
             const latestMonth = sortedMonths.length > 0 ? sortedMonths[sortedMonths.length - 1] : '';
-            const filterBulanEl = document.getElementById('filter-bulan');
-            if (filterBulanEl && latestMonth) filterBulanEl.value = latestMonth;
-            const mgmtFilterBulanEl = document.getElementById('mgmt-filter-bulan');
-            if (mgmtFilterBulanEl && latestMonth) mgmtFilterBulanEl.value = latestMonth;
-            const croFilterBulan = document.getElementById('cro-filter-bulan');
-            if (croFilterBulan && latestMonth) croFilterBulan.value = latestMonth;
             const aiFilterBulan = document.getElementById('ai-filter-bulan');
             if (aiFilterBulan && latestMonth) aiFilterBulan.value = latestMonth;
 
@@ -3838,6 +3913,7 @@
         }
 
         function applyFilters() {
+            const year = document.getElementById('filter-tahun').value;
             const sSearch = document.getElementById('filter-search').value.toLowerCase();
             const sBulan = document.getElementById('filter-bulan').value;
             const sCat = document.getElementById('filter-kategori').value;
@@ -3848,6 +3924,7 @@
             const checkedDistricts = Array.from(document.querySelectorAll('.district-checkbox:checked')).map(cb => cb.value);
 
             filteredData = rawData.filter(row => {
+                if (year && repairRecordYear(row) !== year) return false;
                 if (sBulan && row['BULAN'] !== sBulan) return false;
                 if(sCat && row['KATEGORI'] !== sCat) return false;
                 if(sJenisPaip && row['JENIS PAIP'] !== sJenisPaip) return false;
@@ -4170,6 +4247,7 @@
         function updateManagementTable() {
             const userLevel = localStorage.getItem('sainsUserLevel');
             const sBulan = document.getElementById('mgmt-filter-bulan').value;
+            const year = document.getElementById('mgmt-filter-tahun').value;
             const sStatus = document.getElementById('mgmt-filter-status').value;
 
             let currentPage = 0;
@@ -4178,6 +4256,7 @@
             }
 
             const filteredMgmtData = rawData.filter(r => {
+                if (year && repairRecordYear(r) !== year) return false;
                 if (window.sainsDesktop && r._desktopDraft) return true;
                 if (sBulan && r['BULAN'] !== sBulan) return false;
                 const isComplete = window.isRowComplete(r);
@@ -4189,7 +4268,7 @@
             const mgmtData = filteredMgmtData.map(r => {
                 const noAduan = r['NO ADUAN'] || '';
                 const draftBadge = r._desktopDraft ? '<span class="block text-amber-700 text-xs font-bold">DRAF OFFLINE</span>' : '';
-                const actionBtn = ((userLevel === 'GUEST') ? `<span class="text-xs text-gray-400">View Only</span>` : `<button onclick="openEditModal('${escapeHTML(noAduan)}')" aria-label="Kemaskini rekod ${escapeHTML(noAduan)}" class="px-2.5 py-1 bg-blue-600 text-white rounded text-xs"><i class="fa-solid fa-pen-to-square"></i> Edit</button>`) + draftBadge;
+                const actionBtn = ((userLevel === 'GUEST') ? `<span class="text-xs text-gray-400">View Only</span>` : `<button data-no-aduan="${escapeHTML(noAduan)}" data-repair-sheet="${escapeHTML(repairRecordSheet(r))}" onclick="openEditModal(this.dataset.noAduan, this.dataset.repairSheet)" aria-label="Kemaskini rekod ${escapeHTML(noAduan)}" class="px-2.5 py-1 bg-blue-600 text-white rounded text-xs"><i class="fa-solid fa-pen-to-square"></i> Edit</button>`) + draftBadge;
                 const linkMaps = r['LINK MAPS'] ? `<a href="${escapeHTML(r['LINK MAPS'])}" aria-label="Buka Peta Lokasi" target="_blank" class="text-blue-500"><i class="fa-solid fa-map-location-dot"></i></a>` : '-';
                 let districtAreaVal = r['District Metered Area'] || r['DISTRICT METERED AREA'] || r['districtMeteredArea'] || '-';
                 if (parentFolders.includes(districtAreaVal.trim().toLowerCase())) districtAreaVal = '-';
