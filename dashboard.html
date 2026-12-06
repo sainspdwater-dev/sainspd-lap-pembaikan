@@ -2151,7 +2151,10 @@
                 value && /^(TARIKH & MASA TERIMA ADUAN|TARIKH TERIMA|TARIKHTERIMA)$/i.test(key.trim().replace(/\s+/g, ' '))
             )?.[1];
             const date = parseCustomDate(received);
-            return date.getTime() > 0 ? String(date.getFullYear()) : '';
+            if (date.getTime() > 0) return String(date.getFullYear());
+            const monthYear = /[-/\s](\d{4}|\d{2})$/.exec(String(row.BULAN || '').trim())?.[1];
+            if (monthYear) return monthYear.length === 2 ? '20' + monthYear : monthYear;
+            return row._repairSheet === 'raw data' ? '2026' : row._repairSheet === '2027 pembaikan' ? '2027' : '';
         }
 
         function repairRecordSheet(row) {

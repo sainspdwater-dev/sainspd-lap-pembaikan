@@ -27,4 +27,6 @@ test('year filter scopes month choices and record identity to the received year'
   assert.equal(month.value, '');
   assert.equal(vm.runInContext('repairNoMatches(oldCase, "X", "2027 pembaikan")', context), false);
   assert.equal(vm.runInContext('repairNoMatches(newCase, "X", "2027 pembaikan")', context), true);
+  assert.equal(vm.runInContext('repairRecordYear({ BULAN: "Dec-26" })', context), '2026');
+  assert.equal(vm.runInContext('repairRecordYear({ _repairSheet: "raw data" })', context), '2026');
 });
